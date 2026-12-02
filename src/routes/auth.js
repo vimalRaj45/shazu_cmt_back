@@ -205,6 +205,7 @@ async function authRoutes(fastify, options) {
         }
       }
 
+      const safeRole = role === 'reviewer' ? 'reviewer' : 'author';
       const passwordHash = await bcrypt.hash(password, 10);
       const combinedKeywords = Array.from(new Set([...(Array.isArray(areasOfInterest) ? areasOfInterest : []), ...(Array.isArray(expertiseKeywords) ? expertiseKeywords : [])]));
 
@@ -224,7 +225,7 @@ async function authRoutes(fastify, options) {
           institution || '',
           department || '',
           country || '',
-          role,
+          safeRole,
           qualification || '',
           designation || '',
           domain || '',

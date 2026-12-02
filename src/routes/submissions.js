@@ -7,12 +7,43 @@ const { sendSubmissionConfirmation, sendWithdrawalNotification } = require('../s
 const { logAudit } = require('../services/auditService');
 
 async function submissionRoutes(fastify, options) {
-  // Generate unique submission number helper
-  async function generateSubmissionNumber() {
+  async function canAccessSubmission(user, submissionId, correspondingAuthorId) {
+    if (user.role === 'admin' || user.role === 'chair') return true;
+    if (correspondingAuthorId === user.id) return true;
+    const assignedRes = await db.query(
+      'SELECT id FROM reviewer_assignments WHERE submission_id = $1 AND reviewer_id = $2',
+      [submissionId, user.id]
+    );
+    return assignedRes.rows.length > 0;
+  }
+
+  async function getAuthorizedFileDownload(fileId, currentUser) {
+    const fileRes = await db.query(
+      `SELECT sf.*, s.corresponding_author_id
+       FROM submission_files sf
+       JOIN submissions s ON sf.submission_id = s.id
+       WHERE sf.id = $1`,
+      [fileId]
+    );
+    if (fileRes.rows.length === 0) {
+      return { status: 404, error: 'File not found' };
+    }
+    const file = fileRes.rows[0];
+    const allowed = await canAccessSubmission(currentUser, file.submission_id, file.corresponding_author_id);
+    if (!allowed) {
+      return { status: 403, error: 'You are not authorized to access this file.' };
+    }
+    const downloadUrl = await getDownloadPresignedUrl(file.s3_key);
+    return { status: 200, file, downloadUrl };
+  }
+
+  // Generate unique, race-condition-free submission number using PostgreSQL sequence
+  async function allocateSubmissionIdAndNumber(client) {
     const year = new Date().getFullYear();
-    const countRes = await db.query('SELECT COUNT(*) FROM submissions');
-    const seq = parseInt(countRes.rows[0].count, 10) + 101;
-    return `CMT-${year}-${String(seq).padStart(5, '0')}`;
+    const seqRes = await client.query("SELECT nextval(pg_get_serial_sequence('submissions', 'id')) AS id");
+    const nextId = parseInt(seqRes.rows[0].id, 10);
+    const submissionNumber = `CMT-${year}-${String(nextId + 100).padStart(5, '0')}`;
+    return { nextId, submissionNumber };
   }
 
   // Author: List my submissions
@@ -45,7 +76,7 @@ async function submissionRoutes(fastify, options) {
   // Chair/Admin: List all submissions for a conference
   fastify.get('/conference/:conferenceId', { preHandler: [authenticate, requireRoles('admin', 'chair')] }, async (request, reply) => {
     const { conferenceId } = request.params;
-    const { trackId, status, search } = request.query || {};
+    const { trackId, status, search, page, limit } = request.query || {};
 
     try {
       let queryText = `
@@ -82,6 +113,14 @@ async function submissionRoutes(fastify, options) {
       }
 
       queryText += ' ORDER BY s.id DESC';
+
+      const parsedLimit = limit ? Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200) : null;
+      const parsedPage = page ? Math.max(parseInt(page, 10) || 1, 1) : 1;
+      if (parsedLimit) {
+        const offset = (parsedPage - 1) * parsedLimit;
+        params.push(parsedLimit, offset);
+        queryText += ` LIMIT $${params.length - 1} OFFSET $${params.length}`;
+      }
 
       const res = await db.query(queryText, params);
       return { submissions: res.rows };
@@ -120,20 +159,10 @@ async function submissionRoutes(fastify, options) {
       const submission = res.rows[0];
 
       // Access control check:
-      // Admin/Chair can view all
-      // Author can view own
-      // Reviewer can view only if assigned
-      if (userRole !== 'admin' && userRole !== 'chair') {
-        const isAuthor = submission.corresponding_author_id === userId;
-        const isAssignedReviewerRes = await db.query(
-          'SELECT id FROM reviewer_assignments WHERE submission_id = $1 AND reviewer_id = $2',
-          [id, userId]
-        );
-        const isAssignedReviewer = isAssignedReviewerRes.rows.length > 0;
-
-        if (!isAuthor && !isAssignedReviewer) {
-          return reply.code(403).send({ error: 'You are not authorized to view this paper submission.' });
-        }
+      // Admin/Chair can view all, Author can view own, Reviewer can view only if assigned
+      const allowed = await canAccessSubmission(request.currentUser, id, submission.corresponding_author_id);
+      if (!allowed) {
+        return reply.code(403).send({ error: 'You are not authorized to view this paper submission.' });
       }
 
       // Fetch authors
@@ -171,18 +200,27 @@ async function submissionRoutes(fastify, options) {
       return reply.code(404).send({ error: 'Conference does not exist' });
     }
     const conf = confRes.rows[0];
+    const isPrivileged = request.currentUser.role === 'admin' || request.currentUser.role === 'chair';
+
+    if (!isPrivileged && conf.status !== 'open') {
+      return reply.code(400).send({ error: `Submissions are currently closed for this conference (status: ${conf.status}).` });
+    }
+
+    if (!isPrivileged && conf.submission_deadline && new Date(conf.submission_deadline) < new Date()) {
+      return reply.code(400).send({ error: 'The submission deadline for this conference has passed.' });
+    }
 
     const client = await db.getClient();
     try {
       await client.query('BEGIN');
 
-      const submissionNumber = await generateSubmissionNumber();
+      const { nextId, submissionNumber } = await allocateSubmissionIdAndNumber(client);
 
       const subRes = await client.query(
-        `INSERT INTO submissions (conference_id, track_id, submission_number, title, abstract, keywords, corresponding_author_id, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'submitted')
+        `INSERT INTO submissions (id, conference_id, track_id, submission_number, title, abstract, keywords, corresponding_author_id, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'submitted')
          RETURNING *;`,
-        [conferenceId, trackId || null, submissionNumber, title.trim(), abstract.trim(), keywords, request.currentUser.id]
+        [nextId, conferenceId, trackId || null, submissionNumber, title.trim(), abstract.trim(), keywords, request.currentUser.id]
       );
 
       const newSub = subRes.rows[0];
@@ -373,9 +411,12 @@ async function submissionRoutes(fastify, options) {
         return reply.code(403).send({ error: 'You are not authorized to delete this submission' });
       }
 
-      // If regular author, verify not in finalized status
-      if (!isPrivileged && ['accepted', 'camera_ready_approved'].includes(submission.status)) {
-        return reply.code(400).send({ error: 'Cannot delete paper that has already been accepted.' });
+      // If regular author, verify not in accepted or approved status
+      const isApprovedOrAccepted = ['accepted', 'camera_ready_pending', 'camera_ready_approved'].includes(submission.status);
+      if (!isPrivileged && isApprovedOrAccepted) {
+        return reply.code(400).send({
+          error: 'This paper has already been accepted/approved for publication and cannot be deleted or withdrawn by authors. Please contact the conference chair if you need assistance.',
+        });
       }
 
       // Fetch conference details
@@ -536,20 +577,40 @@ async function submissionRoutes(fastify, options) {
       }
       const submission = subRes.rows[0];
 
+      const isPrivileged = request.currentUser.role === 'admin' || request.currentUser.role === 'chair';
+      const isOwner = submission.corresponding_author_id === request.currentUser.id;
+      if (!isPrivileged && !isOwner) {
+        return reply.code(403).send({ error: 'You are not authorized to upload files to this submission.' });
+      }
+
       const queryType = request.query && (request.query.fileType || request.query.type);
       let fileType = queryType || (data.fields && data.fields.fileType && data.fields.fileType.value);
 
-      // If not explicitly provided and submission is already accepted, automatically treat upload as camera_ready
+      // If not explicitly provided, infer from current submission status
       if (!fileType) {
-        fileType = (submission.status === 'accepted' || submission.status === 'camera_ready_pending' || submission.status === 'camera_ready_approved')
-          ? 'camera_ready'
-          : 'manuscript';
+        if (submission.status === 'revision_required') {
+          fileType = 'revision';
+        } else if (
+          submission.status === 'accepted' ||
+          submission.status === 'camera_ready_pending' ||
+          submission.status === 'camera_ready_approved'
+        ) {
+          fileType = 'camera_ready';
+        } else {
+          fileType = 'manuscript';
+        }
       }
 
       const buffer = await data.toBuffer();
       const originalFilename = data.filename || 'manuscript.pdf';
       const mimeType = data.mimetype;
       const fileSize = buffer.length;
+
+      const ALLOWED_EXTENSIONS = new Set(['.pdf', '.doc', '.docx', '.zip', '.ppt', '.pptx', '.tex']);
+      const ext = (path.extname(originalFilename) || '.pdf').toLowerCase();
+      if (!ALLOWED_EXTENSIONS.has(ext)) {
+        return reply.code(400).send({ error: `Unsupported file type (${ext}). Allowed: ${Array.from(ALLOWED_EXTENSIONS).join(', ')}` });
+      }
 
       const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
       if (fileSize > MAX_FILE_SIZE || data.file?.truncated) {
@@ -564,7 +625,6 @@ async function submissionRoutes(fastify, options) {
       const nextVersion = parseInt(verRes.rows[0].count, 10) + 1;
 
       // Build standardized, space-free file name
-      const ext = path.extname(originalFilename) || '.pdf';
       const confCode = (submission.conference_short_name || 'CONF').replace(/[^a-zA-Z0-9_-]/g, '_');
       const subCode = (submission.submission_number || `SUB-${submission.id}`).replace(/[^a-zA-Z0-9_-]/g, '_');
       const typeLabel = fileType === 'camera_ready' ? 'CameraReady' : fileType === 'revision' ? 'Revision' : fileType === 'supplementary' ? 'Supplementary' : 'Manuscript';
@@ -589,13 +649,22 @@ async function submissionRoutes(fastify, options) {
       );
 
       // Update submission status if uploading revision or camera-ready
-      if (fileType === 'revision') {
-        const rebuttalNotes = (data.fields && data.fields.rebuttalNotes && data.fields.rebuttalNotes.value) || '';
+      let updatedStatus = submission.status;
+      if (fileType === 'revision' || submission.status === 'revision_required') {
+        const queryRebuttal = request.query && request.query.rebuttalNotes;
+        const fieldRebuttal = data.fields && data.fields.rebuttalNotes && data.fields.rebuttalNotes.value;
+        const rebuttalNotes = queryRebuttal || fieldRebuttal || '';
+        updatedStatus = 'under_review';
         await db.query(
-          `UPDATE submissions SET status = 'under_review', rebuttal_notes = COALESCE($1, rebuttal_notes), updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
-          [rebuttalNotes || null, id]
+          `UPDATE submissions 
+           SET status = 'under_review', 
+               rebuttal_notes = COALESCE(NULLIF($1, ''), rebuttal_notes), 
+               updated_at = CURRENT_TIMESTAMP 
+           WHERE id = $2`,
+          [rebuttalNotes ? String(rebuttalNotes).trim() : null, id]
         );
       } else if (fileType === 'camera_ready') {
+        updatedStatus = 'camera_ready_pending';
         await db.query(`UPDATE submissions SET status = 'camera_ready_pending', updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [id]);
       }
 
@@ -619,14 +688,11 @@ async function submissionRoutes(fastify, options) {
   fastify.get('/files/:fileId', { preHandler: [authenticate] }, async (request, reply) => {
     const { fileId } = request.params;
     try {
-      const fileRes = await db.query('SELECT * FROM submission_files WHERE id = $1', [fileId]);
-      if (fileRes.rows.length === 0) {
-        return reply.code(404).send({ error: 'File not found' });
+      const result = await getAuthorizedFileDownload(fileId, request.currentUser);
+      if (result.error) {
+        return reply.code(result.status).send({ error: result.error });
       }
-
-      const file = fileRes.rows[0];
-      const downloadUrl = await getDownloadPresignedUrl(file.s3_key);
-
+      const { file, downloadUrl } = result;
       return {
         file,
         downloadUrl,
@@ -642,14 +708,11 @@ async function submissionRoutes(fastify, options) {
   fastify.get('/files/:fileId/download', { preHandler: [authenticate] }, async (request, reply) => {
     const { fileId } = request.params;
     try {
-      const fileRes = await db.query('SELECT * FROM submission_files WHERE id = $1', [fileId]);
-      if (fileRes.rows.length === 0) {
-        return reply.code(404).send({ error: 'File not found' });
+      const result = await getAuthorizedFileDownload(fileId, request.currentUser);
+      if (result.error) {
+        return reply.code(result.status).send({ error: result.error });
       }
-
-      const file = fileRes.rows[0];
-      const downloadUrl = await getDownloadPresignedUrl(file.s3_key);
-
+      const { file, downloadUrl } = result;
       return {
         downloadUrl,
         publicUrl: file.public_url,

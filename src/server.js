@@ -3,15 +3,32 @@ const fastify = require('fastify')({
   logger: true,
 });
 
+const isProduction = process.env.NODE_ENV === 'production';
+const jwtSecret = process.env.JWT_SECRET;
+if (isProduction && !jwtSecret) {
+  throw new Error('JWT_SECRET environment variable must be set in production');
+}
+
+const allowedOrigins = process.env.CORS_ORIGINS
+  ? process.env.CORS_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
+  : null;
+
+if (isProduction && !allowedOrigins) {
+  console.warn('[Security] CORS_ORIGINS is not set in production; allowing all origins.');
+}
+
 // Plugins
 fastify.register(require('@fastify/cors'), {
-  origin: true, // Allow frontend dev & prod origins
+  origin: allowedOrigins || true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
   credentials: true,
 });
 
 fastify.register(require('@fastify/jwt'), {
-  secret: process.env.JWT_SECRET || 'shazusoft_cmt_super_secret_fallback_key',
+  secret: jwtSecret || 'shazusoft_cmt_super_secret_fallback_key',
+  sign: {
+    expiresIn: process.env.JWT_EXPIRES_IN || '7d',
+  },
 });
 
 fastify.register(require('@fastify/multipart'), {
