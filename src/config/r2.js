@@ -45,12 +45,13 @@ async function uploadToR2(key, fileBuffer, contentType) {
 }
 
 /**
- * Generate a pre-signed download URL (valid for 1 hour)
+ * Generate a pre-signed URL (valid for 1 hour, inline by default for in-browser viewing)
  */
-async function getDownloadPresignedUrl(key, expiresIn = 3600) {
+async function getDownloadPresignedUrl(key, expiresIn = 3600, { inline = true } = {}) {
   const command = new GetObjectCommand({
     Bucket: BUCKET_NAME,
     Key: key,
+    ...(inline ? { ResponseContentDisposition: 'inline' } : {}),
   });
   return await getSignedUrl(r2Client, command, { expiresIn });
 }
