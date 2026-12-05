@@ -237,6 +237,29 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 18. Editorial Board Applications (External Site Webhooks)
+CREATE TABLE IF NOT EXISTS editorial_applications (
+    id SERIAL PRIMARY KEY,
+    publication_name VARCHAR(255) NOT NULL,
+    publication_type VARCHAR(50) NOT NULL DEFAULT 'journal' CHECK (publication_type IN ('journal', 'conference')),
+    source_site VARCHAR(255),
+    conference_id INTEGER REFERENCES conferences(id) ON DELETE SET NULL,
+    full_name VARCHAR(200) NOT NULL,
+    institutional_email VARCHAR(255) NOT NULL,
+    organization VARCHAR(255) NOT NULL,
+    preferred_role VARCHAR(100) NOT NULL,
+    linkedin_url TEXT,
+    resume_cv_url TEXT,
+    research_disciplines TEXT NOT NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'under_review', 'approved', 'rejected')),
+    reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    review_notes TEXT,
+    reviewed_at TIMESTAMP WITH TIME ZONE,
+    raw_payload JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Indices for rapid querying
 CREATE INDEX IF NOT EXISTS idx_submissions_conf ON submissions(conference_id);
 CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(status);
@@ -245,3 +268,6 @@ CREATE INDEX IF NOT EXISTS idx_reviewer_assign_sub ON reviewer_assignments(submi
 CREATE INDEX IF NOT EXISTS idx_reviewer_assign_rev ON reviewer_assignments(reviewer_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_sub ON reviews(submission_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_conf ON audit_logs(conference_id);
+CREATE INDEX IF NOT EXISTS idx_editorial_apps_pub ON editorial_applications(publication_name);
+CREATE INDEX IF NOT EXISTS idx_editorial_apps_status ON editorial_applications(status);
+CREATE INDEX IF NOT EXISTS idx_editorial_apps_email ON editorial_applications(institutional_email);
