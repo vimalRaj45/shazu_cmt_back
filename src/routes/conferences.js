@@ -40,6 +40,64 @@ async function conferenceRoutes(fastify, options) {
     }
   });
 
+  // Public: Verify if a partner journal / conference exists and is active in CMT
+  fastify.get('/verify-partner', async (request, reply) => {
+    const rawName = (request.query?.name || request.query?.journal || request.query?.conference || '').trim();
+    if (!rawName) {
+      return reply.code(400).send({ error: 'Journal or conference name is required' });
+    }
+
+    try {
+      const confRes = await db.query(
+        `SELECT id, name, short_name, status, is_active, submission_deadline, start_date, end_date
+         FROM conferences
+         WHERE LOWER(short_name) = LOWER($1) OR LOWER(name) = LOWER($1)
+         ORDER BY id DESC
+         LIMIT 1`,
+        [rawName]
+      );
+
+      if (confRes.rows.length === 0) {
+        return {
+          exists: false,
+          active: false,
+          submissionsOpen: false,
+          reason: 'not_found',
+          status: null,
+          message: `"${rawName}" does not exist in CMT.`,
+        };
+      }
+
+      const conf = confRes.rows[0];
+      const isInactive = conf.is_active === false || conf.status === 'draft' || conf.status === 'completed';
+      const statusLabel = String(conf.status || 'unknown').replace(/_/g, ' ');
+
+      if (isInactive) {
+        return {
+          exists: true,
+          active: false,
+          submissionsOpen: false,
+          reason: 'inactive',
+          status: conf.status,
+          conference: conf,
+          message: `"${conf.name}" (${conf.short_name}) is currently not active (Status: ${statusLabel}).`,
+        };
+      }
+
+      return {
+        exists: true,
+        active: true,
+        submissionsOpen: conf.status === 'open',
+        reason: 'active',
+        status: conf.status,
+        conference: conf,
+        message: `Verified active: "${conf.name}" (${conf.short_name}) — Status: ${statusLabel}.`,
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to verify partner journal/conference', details: err.message });
+    }
+  });
+
   // Get conference by ID (with tracks, chairs, and stats)
   fastify.get('/:id', async (request, reply) => {
     const { id } = request.params;
