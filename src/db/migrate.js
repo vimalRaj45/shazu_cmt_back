@@ -65,7 +65,7 @@ async function migrate() {
       console.log('Constraint notice:', constraintErr.message);
     }
 
-    // Safely ensure editorial_applications table and indices exist
+    // Safely ensure editorial_applications table, R2 file columns, and indices exist
     await db.query(`
       CREATE TABLE IF NOT EXISTS editorial_applications (
         id SERIAL PRIMARY KEY,
@@ -77,8 +77,11 @@ async function migrate() {
         institutional_email VARCHAR(255) NOT NULL,
         organization VARCHAR(255) NOT NULL,
         preferred_role VARCHAR(100) NOT NULL,
-        linkedin_url TEXT,
-        resume_cv_url TEXT,
+        resume_file_name VARCHAR(255) NOT NULL,
+        resume_file_size BIGINT NOT NULL,
+        resume_mime_type VARCHAR(100),
+        resume_s3_key TEXT NOT NULL,
+        resume_public_url TEXT,
         research_disciplines TEXT NOT NULL,
         status VARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'under_review', 'approved', 'rejected')),
         reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -88,6 +91,13 @@ async function migrate() {
         created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE editorial_applications DROP COLUMN IF EXISTS linkedin_url;
+      ALTER TABLE editorial_applications DROP COLUMN IF EXISTS resume_cv_url;
+      ALTER TABLE editorial_applications ADD COLUMN IF NOT EXISTS resume_file_name VARCHAR(255);
+      ALTER TABLE editorial_applications ADD COLUMN IF NOT EXISTS resume_file_size BIGINT;
+      ALTER TABLE editorial_applications ADD COLUMN IF NOT EXISTS resume_mime_type VARCHAR(100);
+      ALTER TABLE editorial_applications ADD COLUMN IF NOT EXISTS resume_s3_key TEXT;
+      ALTER TABLE editorial_applications ADD COLUMN IF NOT EXISTS resume_public_url TEXT;
       CREATE INDEX IF NOT EXISTS idx_editorial_apps_pub ON editorial_applications(publication_name);
       CREATE INDEX IF NOT EXISTS idx_editorial_apps_status ON editorial_applications(status);
       CREATE INDEX IF NOT EXISTS idx_editorial_apps_email ON editorial_applications(institutional_email);
